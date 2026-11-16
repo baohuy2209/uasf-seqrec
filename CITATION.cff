@@ -10,12 +10,15 @@ authors:
   - family-names: Nguyen
     given-names: Bao-Huy
   - family-names: Nguyen
-    given-names: Quang-Minh Van
+    given-names: Van-Quang-Minh
   - family-names: Nguyen
-    given-names: Truong-Giang Ngoc
+    given-names: Ngoc-Truong-Giang
   - family-names: Nguyen
     given-names: Phuc
     orcid: "https://orcid.org/0000-0002-6577-0159"
+  - family-names: Nguyen
+    given-names: Thu
+    orcid: "https://orcid.org/0000-0002-0571-2117"
 keywords:
   - sequential recommendation
   - item metadata
