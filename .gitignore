@@ -20,6 +20,8 @@ htmlcov/
 /results/*
 !/results/README.md
 !/results/paper/
+!/results/g3b_joint_missingness.pdf
+!/results/g3b_joint_missingness/
 *.pt
 *.npy
 *.npz
