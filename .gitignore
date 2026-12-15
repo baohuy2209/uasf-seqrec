@@ -20,6 +20,7 @@ htmlcov/
 /results/*
 !/results/README.md
 !/results/paper/
+!/results/camera_ready_20261212/
 *.pt
 *.npy
 *.npz
@@ -43,4 +44,5 @@ htmlcov/
 !.env.example
 .DS_Store
 Thumbs.db
-tests
+test
+results/camera_ready_20261212

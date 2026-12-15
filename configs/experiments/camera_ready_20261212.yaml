@@ -1,0 +1,139 @@
+# TAIMMA 2027 Paper 219 — Camera-Ready Post-Review Extension Configuration
+# Supervisor feedback: 12 December 2026. Original F2 framing and v3 artifacts remain immutable.
+protocol_version: camera_ready_20261212_v1
+supervisor_feedback_date: '2026-12-12'
+original_framing_locked: F2
+
+paths:
+  raw_root: data/raw
+  metadata_root: artifacts/metadata
+  source_run_root: runs/memo0711_v3
+  paper_release_root: results/paper
+  diagnostics_root: runs/checkpoint2_20261106
+  output_root: runs/camera_ready_20261212
+  export_root: results/camera_ready_20261212
+
+environment:
+  gpu_contains: RTX 4060
+  python: '3.12.16'
+  torch: 2.13.0+cu130
+  numpy: 2.5.1
+  scipy: 1.18.0
+  scikit-learn: 1.9.0
+  pandas: 3.0.5
+
+training:
+  embedding_dim: 64
+  num_blocks: 2
+  num_heads: 2
+  max_seq_len: 50
+  dropout: 0.2
+  learning_rate: 0.001
+  weight_decay: 0.0
+  batch_size: 256
+  epochs: 100
+  patience: 20
+
+statistics:
+  bootstrap_reps: 1000
+  bootstrap_seed: 42
+  holm_alpha: 0.05
+
+gate:
+  hidden_dim: 32
+  tau: 1.0
+  kappa: 0.1
+  lambda_util: 0.5
+  lambda_sparse: 0.001
+  soft_label_temperature: 0.2
+
+datasets:
+  - beauty
+  - sports
+  - toys
+
+dataset_keys:
+  beauty: Beauty
+  sports: Sports_and_Outdoors
+  toys: Toys_and_Games
+
+g1_defaults:
+  # Engineering defaults for Supervisor G1 (three windows, first in-window target, all earlier history, train-only catalog).
+  quantiles: [0.80, 0.90]
+  quantile_rule: nearest_rank_ceil
+  target_rule: first_in_window
+  tie_rule: asin_asc_strictly_earlier_history
+  all_padding_policy: existing_finite_forward
+  title_encoder: all-MiniLM-L6-v2
+  title_dim: 384
+  seeds: [42, 43, 44]
+  models: [id, early_CBT, late_CBT]
+
+g3b:
+  datasets: [beauty, sports, toys]
+  models: [early_CBT, early_sd]
+  seeds: [42, 43, 44]
+  missing_rates: [0.0, 0.2, 0.4, 0.6, 0.8]
+
+g3d:
+  dataset: beauty
+  seeds: [42, 43, 44, 45, 46]
+  label_rule: non_harmful_gt_neg_epsilon
+
+packages:
+  temporal-audit:
+    work_package: T01
+    priority: required
+    execution: cpu_only
+    opt_in: false
+  g3a:
+    work_package: T04
+    priority: required
+    execution: cpu_only
+    opt_in: false
+  corrected-p:
+    work_package: corrected-p
+    priority: required
+    execution: cpu_only
+    opt_in: false
+  g1:
+    work_package: T02
+    priority: P1
+    execution: gpu_training_and_release
+    opt_in: false
+  g3d:
+    work_package: T07
+    priority: P1
+    execution: gpu_gate_training_and_release
+    opt_in: false
+  g3b:
+    work_package: T08
+    priority: P1
+    execution: gpu_inference_only
+    opt_in: false
+  figures:
+    work_package: T14
+    priority: required
+    execution: cpu_reporting
+    opt_in: false
+  g2:
+    work_package: T05
+    priority: P2
+    execution: gpu_opt_in
+    opt_in: true
+    dataset: sports
+    seeds: [42, 43, 44, 45, 46]
+  g3c:
+    work_package: T06
+    priority: P3
+    execution: gpu_opt_in
+    opt_in: true
+    dataset: sports
+    seeds: [42, 43, 44]
+  k4:
+    work_package: T10
+    priority: optional
+    execution: gpu_opt_in_default_off
+    opt_in: true
+    dataset: beauty
+    seeds: [43, 44]
