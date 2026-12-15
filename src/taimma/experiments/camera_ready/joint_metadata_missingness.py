@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,7 @@ import pandas as pd
 from metadata_pipeline.loader import load_catalog
 from ...data.ingestion import Amazon2014Ingestor
 from ...data.split import SequenceSplitter
+from ...paths import resolve_project_path
 from ..checkpoint2 import rank_frame
 from ..checkpoint2_protocol import context_signature, validate_catalog_mapping
 from ..memo0711_robustness import tensor_sha
@@ -20,6 +22,7 @@ from .common import (
     atomic_write_csv,
     atomic_write_json,
     canonical_digest,
+    load_archived_job_record,
     exclusive_lock,
     parse_and_validate_ranks,
     read_verified_bytes,
@@ -181,15 +184,15 @@ def _select_probe_batch(samples, attrs, masks, selected_mask: np.ndarray, batch_
     return first_batch
 
 
-def _load_early_adapter(source_root: Path, dataset: str, job: str, attrs: dict, masks: dict, device: str):
+def _load_early_adapter(
+    source_root: Path, dataset: str, job: str, attrs: dict, masks: dict, device: str,
+    frozen: dict[str, str] | None = None,
+):
     import torch
     from ...training.checkpoint2_trainer import ModelAdapter, ModelSpec, build_model
 
     job_dir = source_root / dataset / "jobs" / job
-    comp_path = job_dir / "completed.json"
-    if not comp_path.is_file():
-        raise FileNotFoundError(f"Missing completed.json for {dataset}/{job}: {comp_path}")
-    rec = json.loads(comp_path.read_text(encoding="utf-8"))
+    rec = load_archived_job_record(source_root, dataset, job, frozen)
     ckpt_rel = rec["checkpoint"]
     ckpt_path = safe_path(job_dir, ckpt_rel)
     if not ckpt_path.is_file():
@@ -198,8 +201,12 @@ def _load_early_adapter(source_root: Path, dataset: str, job: str, attrs: dict, 
     if sha256_file(ckpt_path) != exp_sha:
         raise ValueError(f"Checkpoint SHA256 mismatch for {dataset}/{job}")
     spec = ModelSpec(**{**rec["spec"], "sources": tuple(rec["spec"]["sources"])})
+    if spec.kind != "early" or spec.seed != int(job.rsplit("_", 1)[1]) or tuple(spec.sources) != SOURCES:
+        raise ValueError(f"Unexpected frozen Early specification for {dataset}/{job}")
     model = build_model(spec, len(masks["category"]), attrs)
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    if "spec" in ckpt and canonical_digest(ckpt["spec"]) != canonical_digest(rec["spec"]):
+        raise ValueError(f"Checkpoint specification mismatch for {dataset}/{job}")
     model.load_state_dict(ckpt["model_state_dict"])
     adapter = ModelAdapter(model, spec, attrs, masks, device=device)
     adapter.model.eval()
@@ -216,20 +223,32 @@ def _zero_rate_reference(
     def verified(relative: str) -> bytes:
         if not frozen.get(relative):
             raise ValueError(f"Missing freeze binding for {relative}")
-        return read_verified_bytes(safe_path(source_root, relative), frozen[relative])[0]
+        path = safe_path(source_root, relative)
+        if path.is_file():
+            return read_verified_bytes(path, frozen[relative])[0]
+        archive = resolve_project_path("configs/experiments/camera_ready_v3_zero_references.zip")
+        with zipfile.ZipFile(archive) as bundle:
+            try:
+                raw = bundle.read(relative)
+            except KeyError as exc:
+                raise FileNotFoundError(f"No archived zero-mask reference for {relative}") from exc
+        from .common import sha256_bytes
+        if sha256_bytes(raw) != frozen[relative]:
+            raise ValueError(f"Bundled zero-mask reference SHA256 mismatch: {relative}")
+        return raw
 
-    rec = json.loads(verified(f"{job_rel}/completed.json"))
+    rec = load_archived_job_record(source_root, dataset, job, frozen)
     checkpoint = rec["checkpoint"]
     if frozen.get(f"{job_rel}/{checkpoint}") != checkpoint_sha:
         raise ValueError(f"Checkpoint differs from frozen model for {dataset}/{job}")
     direct = f"{job_rel}/{(Path(checkpoint).parent / 'per_user_test.csv').as_posix()}"
-    if safe_path(source_root, direct).is_file():
+    if frozen.get(direct):
         return parse_and_validate_ranks(verified(direct), num_items, direct), direct
 
     # Memo 0711 identifies an Early model by both checkpoint hashes, even at full weight.
     seed = int(job.rsplit("_", 1)[1])
     id_job = f"{dataset}/jobs/id_{seed}"
-    id_rec = json.loads(verified(f"{id_job}/completed.json"))
+    id_rec = load_archived_job_record(source_root, dataset, f"id_{seed}", frozen)
     fallback_sha = frozen.get(f"{id_job}/{id_rec['checkpoint']}")
     if not fallback_sha:
         raise ValueError(f"Unbound ID fallback for {dataset}/{job}")
@@ -237,9 +256,12 @@ def _zero_rate_reference(
     for source in SOURCES:
         prefix = f"{dataset}/robustness_evidence_v3/{job}/{source}_0.00"
         relative = f"{prefix}/per_user_test.csv"
-        if not safe_path(source_root, relative).is_file():
+        if relative not in frozen:
             continue
-        manifest = json.loads(verified(f"{prefix}/manifest.json"))
+        try:
+            manifest = json.loads(verified(f"{prefix}/manifest.json"))
+        except FileNotFoundError:
+            continue
         signature = manifest["signature"]
         expected = dict(job=job, seed=seed, source=source, missing_rate=0.0,
                         contexts_sha256=contexts_sha, model=expected_model)
@@ -322,7 +344,7 @@ def run_joint_metadata_missingness(
         for seed in JOINT_MISSINGNESS_SEEDS:
             for family in JOINT_MISSINGNESS_MODELS:
                 job = f"{family}_{seed}"
-                adapter, ckpt_sha, rec = _load_early_adapter(source_root, dataset, job, attrs, original_masks, device)
+                adapter, ckpt_sha, rec = _load_early_adapter(source_root, dataset, job, attrs, original_masks, device, frozen)
                 cases_info: dict[float, tuple[dict[str, Any], pd.DataFrame, dict[str, Any], np.ndarray]] = {}
                 reference, origin = _zero_rate_reference(
                     source_root, frozen, dataset, job, ckpt_sha, contexts_sha, split.num_items

@@ -52,7 +52,7 @@ python -B -c "from taimma.experiments.camera_ready.common import load_camera_rea
 ```
 
 - G1 preflight checks original inputs. Re-run prepare on any old partial G1 Sports staging directory before encoding. A literal Title such as `null` stays available as in the original catalog. An empty cell stays missing. Use a fresh `--output` consistently across stages for any finalized or locked dataset.
-- G3b requires frozen weights and the matching original per-user test ranks. Preserve `robustness_evidence_v3` for jobs without a direct rank file. The zero-mask check covers both new and resumed cases.
+- G3b accepts a checkpoint-only v3 jobs directory. Missing completed.json is read from configs/experiments/camera_ready_v3_job_records.json, bound byte-for-byte to results/paper/run/freeze.json. Existing records and checkpoint SHA-256 are still verified. Keep the checkpoint at its original attempt path. G3b requires frozen weights and the matching original per-user test ranks. Preserve `robustness_evidence_v3` for jobs without a direct rank file. The zero-mask check covers both new and resumed cases.
 - G3d can use the five archived Train-meta delta files or the explicit recovery stage with original checkpoints. Preserve the recovery manifest. The CPU audit covers the three CPU analyses only. Check each GPU package separately.
 
 ### 2. Server GPU Workflow (RTX 4060, `runs/memo0711_v3` with `.pt` weights)

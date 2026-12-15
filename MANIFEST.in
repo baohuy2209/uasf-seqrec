@@ -19,3 +19,6 @@ prune .tmp
 prune .venv
 prune build
 global-exclude *.py[cod] *.pt *.npy *.npz *.lock
+
+include configs/experiments/camera_ready_v3_job_records.json
+include configs/experiments/camera_ready_v3_zero_references.zip

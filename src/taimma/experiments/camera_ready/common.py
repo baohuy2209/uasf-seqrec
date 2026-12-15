@@ -282,6 +282,37 @@ def parse_and_validate_ranks(
     return frame.sort_values("user_idx").reset_index(drop=True)
 
 
+def load_archived_job_record(
+    source_root: Path, dataset: str, job: str, frozen: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve original v3 job metadata without modifying a checkpoint-only archive."""
+    relative = f"{dataset}/jobs/{job}/completed.json"
+    path = safe_path(source_root, relative)
+    if frozen is None:
+        freeze_path = resolve_project_path("results/paper/run/freeze.json")
+        frozen = json.loads(freeze_path.read_text(encoding="utf-8"))["files"]
+    expected = frozen.get(relative)
+    if path.is_file():
+        record_bytes, _ = read_verified_bytes(path, expected_sha256=expected)
+    else:
+        if not expected:
+            raise ValueError(f"No frozen completed record binding for {relative}")
+        archive = resolve_project_path("configs/experiments/camera_ready_v3_job_records.json")
+        records = json.loads(archive.read_text(encoding="utf-8"))["records"]
+        if relative not in records:
+            raise FileNotFoundError(f"Missing completed.json and bundled v3 record for {relative}")
+        record_bytes = records[relative].encode("utf-8")
+        if sha256_bytes(record_bytes) != expected:
+            raise ValueError(f"Bundled completed record SHA256 mismatch for {relative}")
+    record = json.loads(record_bytes)
+    checkpoint_relative = f"{dataset}/jobs/{job}/{record['checkpoint']}"
+    safe_path(source_root, checkpoint_relative)
+    expected_weight = frozen.get(checkpoint_relative)
+    if expected_weight and record["artifacts"].get(record["checkpoint"]) != expected_weight:
+        raise ValueError(f"Checkpoint binding differs from frozen archive for {relative}")
+    return record
+
+
 def classify_ci_against_zero(ci_lower: float, ci_upper: float) -> str:
     """Zero-touching intervals are explicitly classified as includes_zero."""
     if ci_lower > 0.0:

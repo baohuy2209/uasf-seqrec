@@ -10,6 +10,7 @@ from ...paths import PROJECT_ROOT
 from .common import (
     atomic_write_json,
     load_camera_ready_config,
+    load_archived_job_record,
     read_verified_bytes,
     resolve_runtime_paths,
     safe_path,
@@ -229,24 +230,29 @@ def preflight_package(
 
     elif pkg == "g3b":
         unnecessary.extend(["gate weights", "Train-meta deltas", "K4"])
+        frozen = json.loads((paper_root / "run/freeze.json").read_text(encoding="utf-8"))["files"]
         for ds in datasets:
             for seed in JOINT_MISSINGNESS_SEEDS:
                 for fam in JOINT_MISSINGNESS_MODELS:
-                    crel = f"{ds}/jobs/{fam}_{seed}/completed.json"
-                    cp = src_root / crel
-                    if not cp.is_file():
-                        absent.append({"path": crel, "expected_sha256": "", "owner": "server_v3"})
+                    job = f"{fam}_{seed}"
+                    crel = f"{ds}/jobs/{job}/completed.json"
+                    try:
+                        rec = load_archived_job_record(src_root, ds, job, frozen)
+                    except FileNotFoundError:
+                        absent.append({"path": crel, "expected_sha256": frozen.get(crel, ""), "owner": "server_v3"})
+                        continue
+                    except (ValueError, KeyError):
+                        mismatched.append(crel)
+                        continue
+                    wrel = f"{ds}/jobs/{job}/{rec['checkpoint']}"
+                    wp = safe_path(src_root, wrel)
+                    exp = rec["artifacts"][rec["checkpoint"]]
+                    if not wp.is_file():
+                        absent.append({"path": wrel, "expected_sha256": exp, "owner": "server_v3"})
+                    elif sha256_file(wp) != exp:
+                        mismatched.append(wrel)
                     else:
-                        rec = json.loads(cp.read_text(encoding="utf-8"))
-                        wrel = f"{ds}/jobs/{fam}_{seed}/{rec['checkpoint']}"
-                        wp = src_root / wrel
-                        exp = rec["artifacts"].get(rec["checkpoint"], "")
-                        if not wp.is_file():
-                            absent.append({"path": wrel, "expected_sha256": exp, "owner": "server_v3"})
-                        elif sha256_file(wp) != exp:
-                            mismatched.append(wrel)
-                        else:
-                            present.append(wrel)
+                        present.append(wrel)
 
     elif pkg == "figures":
         unnecessary.extend(["*.pt checkpoints", "CUDA", "data/raw/*"])

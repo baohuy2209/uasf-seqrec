@@ -94,7 +94,7 @@ def test_zero_mask_reference_fallback_and_strict_parity(tmp_path) -> None:
 
     job = "sports/jobs/early_sd_42"
     for directory, sha in [(job, "early"), ("sports/jobs/id_42", "id")]:
-        add(directory + "/completed.json", b'{"checkpoint":"checkpoint.pt"}')
+        add(directory + "/completed.json", json.dumps({"checkpoint": "checkpoint.pt", "artifacts": {"checkpoint.pt": sha}}).encode())
         frozen[directory + "/checkpoint.pt"] = sha
     args = (tmp_path, frozen, "sports", "early_sd_42", "early", "contexts", 12)
     with pytest.raises(FileNotFoundError, match="No archived"):
@@ -126,3 +126,78 @@ def test_zero_mask_reference_fallback_and_strict_parity(tmp_path) -> None:
     (tmp_path / job / "per_user_test.csv").write_bytes(b"corrupt")
     with pytest.raises(ValueError):
         _zero_rate_reference(*args)
+
+
+def test_checkpoint_only_archive_loads_without_creating_completed(tmp_path, monkeypatch) -> None:
+    import json
+    from dataclasses import asdict
+    from taimma.experiments.camera_ready import common
+    from taimma.experiments.camera_ready.joint_metadata_missingness import _load_early_adapter
+    from taimma.experiments.camera_ready.runner import preflight_package
+
+    attrs = {"category": torch.ones((5, 1), dtype=torch.long),
+             "brand": torch.ones(5, dtype=torch.long), "title": torch.ones((5, 8))}
+    masks = {s: torch.ones(5) for s in attrs}
+    spec = ModelSpec("early", 42)
+    model = build_model(spec, 5, attrs)
+    weight = tmp_path / "beauty/jobs/early_CBT_42/attempt_001/checkpoint.pt"
+    weight.parent.mkdir(parents=True)
+    torch.save({"spec": asdict(spec), "model_state_dict": model.state_dict()}, weight)
+    relative = "beauty/jobs/early_CBT_42/completed.json"
+    checkpoint = "attempt_001/checkpoint.pt"
+    raw = json.dumps({"checkpoint": checkpoint, "spec": asdict(spec),
+                      "artifacts": {checkpoint: common.sha256_file(weight)}})
+    frozen = {relative: common.sha256_bytes(raw.encode()),
+              relative.replace("completed.json", checkpoint): common.sha256_file(weight)}
+    archive = tmp_path / "records.json"
+    archive.write_text(json.dumps({"records": {relative: raw}}), encoding="utf-8")
+    monkeypatch.setattr(common, "resolve_project_path", lambda _: archive)
+    adapter, digest, _ = _load_early_adapter(tmp_path, "beauty", "early_CBT_42", attrs, masks, "cpu", frozen)
+    assert digest == common.sha256_file(weight)
+    assert not (weight.parent.parent / "completed.json").exists()
+    with torch.no_grad():
+        assert torch.isfinite(adapter.predict(torch.tensor([[0, 1, 2]]))).all()
+
+    paper = tmp_path / "paper"
+    (paper / "run").mkdir(parents=True)
+    (paper / "run/freeze.json").write_text(json.dumps({"files": frozen}), encoding="utf-8")
+    paths = {k: tmp_path for k in ("raw_root", "metadata_root", "source_run_root", "diagnostics_root")}
+    paths["paper_release_root"] = paper
+    preflight = preflight_package("g3b", {}, paths, ["beauty"])
+    assert preflight["present_count"] == 1
+    assert relative not in preflight["mismatched"]
+    assert preflight["status"] == "INCOMPLETE"
+    weight.write_bytes(b"wrong checkpoint")
+    with pytest.raises(ValueError, match="Checkpoint SHA256"):
+        _load_early_adapter(tmp_path, "beauty", "early_CBT_42", attrs, masks, "cpu", frozen)
+    archive.write_text(json.dumps({"records": {relative: raw + " "}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Bundled completed record SHA256"):
+        common.load_archived_job_record(tmp_path, "beauty", "early_CBT_42", frozen)
+    # A corrupt existing completed.json must never be silently replaced by the fallback.
+    (weight.parent.parent / "completed.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError):
+        common.load_archived_job_record(tmp_path, "beauty", "early_CBT_42", frozen)
+    with pytest.raises(ValueError, match="Unsafe"):
+        common.load_archived_job_record(tmp_path, "../beauty", "early_CBT_42", frozen)
+
+
+@pytest.mark.parametrize("dataset,n", [("beauty", 11998), ("sports", 18132), ("toys", 11766)])
+@pytest.mark.parametrize("family", ["early_CBT", "early_sd"])
+@pytest.mark.parametrize("seed", [42, 43, 44])
+def test_empty_server_archive_uses_frozen_zero_reference(tmp_path, dataset, n, family, seed) -> None:
+    import json
+    import zipfile
+    from taimma.paths import resolve_project_path
+    from taimma.experiments.camera_ready.common import load_archived_job_record
+    from taimma.experiments.camera_ready.joint_metadata_missingness import _zero_rate_reference
+
+    frozen = json.loads(resolve_project_path("results/paper/run/freeze.json").read_text())["files"]
+    job = f"{family}_{seed}"
+    rec = load_archived_job_record(tmp_path, dataset, job, frozen)
+    sha = rec["artifacts"][rec["checkpoint"]]
+    with zipfile.ZipFile(resolve_project_path("configs/experiments/camera_ready_v3_zero_references.zip")) as z:
+        manifest = f"{dataset}/robustness_evidence_v3/{job}/brand_0.00/manifest.json"
+        context = json.loads(z.read(manifest))["signature"]["contexts_sha256"] if manifest in z.namelist() else "direct"
+    ref, origin = _zero_rate_reference(tmp_path, frozen, dataset, job, sha, context, n)
+    assert len(ref) == {"beauty": 22363, "sports": 35598, "toys": 19412}[dataset]
+    assert not list(tmp_path.rglob("*"))
