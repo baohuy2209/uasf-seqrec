@@ -111,3 +111,29 @@ def test_freeze_and_tamper_detection(tmp_path: Path):
     art.write_text("x\n2\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Frozen file missing or modified"):
         verify_package_freeze(repo, pkg_root, cfg_path)
+
+
+def test_empty_cpu_audit_is_incomplete(tmp_path: Path) -> None:
+    from taimma.experiments.camera_ready.runner import audit_camera_ready
+    result = audit_camera_ready({}, {"output_root": tmp_path})
+    assert result["status"] == "INCOMPLETE"
+
+
+def test_recovered_delta_preflight_and_integrity(tmp_path: Path) -> None:
+    from taimma.experiments.camera_ready.runner import preflight_package
+    paths = {name: tmp_path / name for name in (
+        "output_root", "raw_root", "metadata_root", "source_run_root", "paper_release_root", "diagnostics_root"
+    )}
+    recovered = paths["output_root"] / "g3d/beauty/recovered_deltas"
+    recovered.mkdir(parents=True)
+    raw = b"user_idx,source_name,delta_ce\n1,category,0.2\n1,brand,0.1\n1,title,0.0\n"
+    delta = recovered / "early_sd_42_utility_both_labels.csv"
+    delta.write_bytes(raw)
+    (recovered / "recovery_manifest.json").write_text(json.dumps({
+        "parity_with_archived_labels_verified": True, "seeds": {"early_sd_42": {"sha256": sha256_bytes(raw)}}
+    }), encoding="utf-8")
+    result = preflight_package("g3d", {}, paths, ["beauty"])
+    assert result["present_count"] == 1 and result["status"] == "INCOMPLETE"
+    delta.write_bytes(raw + b"unexpected")
+    result = preflight_package("g3d", {}, paths, ["beauty"])
+    assert result["mismatched"] == ["beauty/per_seed_s2/early_sd_42/utility_both_labels.csv"]

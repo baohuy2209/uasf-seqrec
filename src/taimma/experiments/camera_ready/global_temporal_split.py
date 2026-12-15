@@ -313,6 +313,9 @@ def prepare_global_temporal_dataset(
     """Prepare G1 split and rebuild train-only catalog/vocabularies without mutating original metadata."""
     if dataset not in DATASET_KEYS:
         raise ValueError(f"Unsupported dataset: {dataset}")
+    ds_root = Path(package_root) / dataset
+    if any((ds_root / key).exists() for key in ("freeze.json", "protocol.lock.json", "jobs", "metadata/manifest.json")):
+        raise FileExistsError(f"Preserve finalized G1 metadata and jobs in {ds_root}; use a fresh --output")
     dataset_key = DATASET_KEYS[dataset]
     orig_meta_dir = Path(orig_metadata_root) / dataset
     orig_manifest = _verify_original_metadata_bundle(orig_meta_dir)
@@ -334,9 +337,9 @@ def prepare_global_temporal_dataset(
 
     split, stats = build_global_temporal_split(seqs_ing, max_seq_len=max_seq_len, min_interactions=min_interactions)
 
-    # Read original cohort metadata keyed strictly by raw_item_id.
-    cohort_orig = pd.read_csv(orig_meta_dir / "cohort_metadata.csv")
-    orig_meta_tbl = pd.read_csv(orig_meta_dir / "metadata.csv")
+    # Match the original loader: the literal title "null" is distinct from an empty cell.
+    cohort_orig = read_table(orig_meta_dir / "cohort_metadata.csv")
+    orig_meta_tbl = read_table(orig_meta_dir / "metadata.csv")
     orig_title_arr = np.load(orig_meta_dir / "title_embeddings.npy", allow_pickle=False)
     if orig_title_arr.shape[1] != title_dim:
         raise ValueError(f"Unexpected original title dim {orig_title_arr.shape[1]} != {title_dim}")
@@ -402,7 +405,6 @@ def prepare_global_temporal_dataset(
     catalog_df["brand_idx"] = catalog_df["brand"].map(lambda v: brand_vocab.get(v, 0))
     catalog_df["categories"] = catalog_df["categories"].map(lambda vs: json.dumps(vs, ensure_ascii=False))
 
-    ds_root = Path(package_root) / dataset
     meta_out = ds_root / "metadata"
     meta_out.mkdir(parents=True, exist_ok=True)
 
@@ -552,17 +554,37 @@ def encode_temporal_catalog_titles(
         raise RuntimeError("Title encoding requires explicit --execute-title-encoding")
     ds_root = Path(package_root) / dataset
     meta_out = ds_root / "metadata"
+    if any((ds_root / key).exists() for key in ("freeze.json", "protocol.lock.json", "jobs", "metadata/manifest.json")):
+        raise FileExistsError(f"Preserve finalized G1 metadata and jobs in {ds_root}; use a fresh --output")
     missing_path = meta_out / "missing_title_embeddings.json"
     if not missing_path.is_file():
         raise FileNotFoundError(f"Run --stage prepare --package g1 --datasets {dataset} first")
     missing_info = json.loads(missing_path.read_text(encoding="utf-8"))
-    catalog_df = pd.read_csv(meta_out / "metadata.csv")
-    full_df = pd.read_csv(meta_out / "item_map.csv")
+    catalog_df = read_table(meta_out / "metadata.csv")
+    full_df = read_table(meta_out / "item_map.csv")
     orig_manifest = _verify_original_metadata_bundle(Path(orig_metadata_root) / dataset)
     ingestor = Amazon2014Ingestor(str(raw_root), dataset_key=DATASET_KEYS[dataset])
     reviews_path_str, _ = ingestor.resolve_paths()
     reviews_path = Path(reviews_path_str)
     reviews_sha = compute_file_sha256(str(reviews_path))
+
+    if reviews_sha != orig_manifest["reviews_sha256"]:
+        raise ValueError("G1 raw reviews changed since preparation")
+    if missing_info["encoder"] != encoder_name or canonical_digest(missing_info["missing_items"]) != missing_info["missing_mapping_sha256"]:
+        raise ValueError("G1 encoder or missing title mapping changed since preparation")
+    # Reject stale pre-fix staging directories before invoking the encoder.
+    original = read_table(Path(orig_metadata_root) / dataset / "cohort_metadata.csv").set_index("raw_item_id")
+    aligned = original.loc[catalog_df["raw_item_id"]]
+    if not np.array_equal(aligned["title"].to_numpy(), catalog_df["title"].to_numpy()) or not np.array_equal(
+        flags(aligned["has_title"]), flags(catalog_df["has_title"])
+    ):
+        raise ValueError("G1 Title mismatch with original cohort. Re-run prepare before encoding.")
+    for item in missing_info["missing_items"]:
+        row = catalog_df.iloc[int(item["model_item_id"]) - 1]
+        if (row["model_item_id"], row["raw_item_id"], row["title"]) != (
+            item["model_item_id"], item["raw_item_id"], item["title"]
+        ):
+            raise ValueError("G1 missing title row does not match staged catalog")
 
     from sentence_transformers import SentenceTransformer
     model = SentenceTransformer(encoder_name)
@@ -679,8 +701,8 @@ def _reconstruct_global_temporal_split(dataset: str, raw_root: Path, meta_out: P
     ingestor = Amazon2014Ingestor(str(raw_root), dataset_key=DATASET_KEYS[dataset])
     seqs, _ = ingestor.build_interaction_sequences(min_interactions=5, include_metadata=False)
     split, stats = build_global_temporal_split(seqs, max_seq_len=cfg["training"]["max_seq_len"], min_interactions=5)
-    catalog_df = pd.read_csv(meta_out / "metadata.csv")
-    item_map = pd.read_csv(meta_out / "item_map.csv")
+    catalog_df = read_table(meta_out / "metadata.csv")
+    item_map = read_table(meta_out / "item_map.csv")
     validate_catalog_mapping(catalog_df, item_map, split)
     return split, stats
 

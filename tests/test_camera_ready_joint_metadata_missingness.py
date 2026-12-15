@@ -76,3 +76,53 @@ def test_probe_joint_adapter_detects_broken_wrapper_and_zeroes_title_bias():
     with pytest.raises(ValueError, match="candidate catalog_brand_mask"):
         probe_joint_adapter(adapter, ids, intended)
     assert torch.equal(adapter.masks["brand"], masks["brand"])
+
+
+def test_zero_mask_reference_fallback_and_strict_parity(tmp_path) -> None:
+    import json
+    import pandas as pd
+    from taimma.experiments.camera_ready.common import canonical_digest, sha256_bytes
+    from taimma.experiments.camera_ready.joint_metadata_missingness import _zero_rate_reference, _check_zero_rate
+
+    frozen = {}
+
+    def add(rel: str, data: bytes) -> None:
+        path = tmp_path / rel
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(data)
+        frozen[rel] = sha256_bytes(data)
+
+    job = "sports/jobs/early_sd_42"
+    for directory, sha in [(job, "early"), ("sports/jobs/id_42", "id")]:
+        add(directory + "/completed.json", b'{"checkpoint":"checkpoint.pt"}')
+        frozen[directory + "/checkpoint.pt"] = sha
+    args = (tmp_path, frozen, "sports", "early_sd_42", "early", "contexts", 12)
+    with pytest.raises(FileNotFoundError, match="No archived"):
+        _zero_rate_reference(*args)
+    prefix = "robustness_evidence_v3/early_sd_42/brand_0.00"
+    csv = prefix + "/per_user_test.csv"
+    ranks = pd.DataFrame(dict(user_idx=[1, 2], target_idx=[3, 0], rank=[1, 13]))
+    ranks["ndcg@10"] = [1., 0.]
+    raw = ranks.to_csv(index=False).encode()
+    add("sports/" + csv, raw)
+    signature = dict(job="early_sd_42", seed=42, source="brand", missing_rate=0.,
+                     contexts_sha256="contexts", model=canonical_digest(
+                         dict(early="early", fallback="id", policy="separate_ID_0711")))
+    add("sports/" + prefix + "/manifest.json", json.dumps({
+        "signature": signature, "files": {csv: sha256_bytes(raw)},
+    }).encode())
+    ref, origin = _zero_rate_reference(*args)
+    assert origin == "sports/" + csv
+    _check_zero_rate(ranks.iloc[::-1], ref, origin)
+    for column in ("user_idx", "target_idx", "rank"):
+        wrong = ranks.copy()
+        wrong.loc[0, column] += 2
+        with pytest.raises(ValueError, match="mismatch"):
+            _check_zero_rate(wrong, ref, origin)
+    with pytest.raises(ValueError, match="signature mismatch"):
+        _zero_rate_reference(*args[:-2], "stale", 12)
+    add(job + "/per_user_test.csv", raw)
+    assert _zero_rate_reference(*args)[1] == job + "/per_user_test.csv"
+    (tmp_path / job / "per_user_test.csv").write_bytes(b"corrupt")
+    with pytest.raises(ValueError):
+        _zero_rate_reference(*args)

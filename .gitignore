@@ -44,5 +44,5 @@ htmlcov/
 !.env.example
 .DS_Store
 Thumbs.db
-test
+tests
 results/camera_ready_20261212

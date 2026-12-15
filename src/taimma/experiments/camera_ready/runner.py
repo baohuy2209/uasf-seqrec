@@ -24,6 +24,7 @@ from .joint_metadata_missingness import JOINT_MISSINGNESS_MODELS, JOINT_MISSINGN
 from .sports_brand_shuffling import fit_sports_brand_shuffle_models, freeze_sports_brand_shuffling, prepare_sports_brand_permutations, release_sports_brand_shuffle_test
 from .non_harmful_gating import (
     NON_HARMFUL_GATE_SEEDS,
+    _resolve_raw_delta_file,
     fit_non_harmful_gates,
     freeze_non_harmful_gating,
     prepare_non_harmful_gate_labels,
@@ -141,7 +142,7 @@ def preflight_package(
             except FileNotFoundError:
                 absent.append({"path": manifest["reviews_file"], "expected_sha256": manifest["reviews_sha256"], "owner": "raw_data"})
             if pkg == "g1":
-                for fn in ("cohort_metadata.csv", "metadata.csv", "title_embeddings.npy"):
+                for fn in ("cohort_metadata.csv", "metadata.csv", "item_map.csv", "availability_mask.csv", "title_embeddings.npy"):
                     fp = meta_root / ds / fn
                     if not fp.is_file():
                         absent.append({"path": f"artifacts/metadata/{ds}/{fn}", "expected_sha256": manifest["artifact_sha256"].get(fn, ""), "owner": "metadata_pipeline"})
@@ -212,14 +213,19 @@ def preflight_package(
                     else:
                         present.append(wrel)
             drel = f"beauty/per_seed_s2/early_sd_{seed}/utility_both_labels.csv"
-            dp = (deltas_root / drel) if deltas_root else (src_root / drel)
             exp_d = ff.get(drel, "")
             if not exp_d and (src_root / f"beauty/per_seed_s2/early_sd_{seed}/alignment_cache.json").is_file():
                 exp_d = json.loads((src_root / f"beauty/per_seed_s2/early_sd_{seed}/alignment_cache.json").read_text(encoding="utf-8")).get("files", {}).get("utility_both_labels.csv", "")
-            if not dp.is_file():
+            try:
+                _, _, origin = _resolve_raw_delta_file(
+                    src_root, paths["output_root"] / "g3d", deltas_root, seed, freeze_doc or None,
+                )
+            except FileNotFoundError:
                 absent.append({"path": drel, "expected_sha256": exp_d, "owner": "server_v3_or_recover"})
+            except (ValueError, KeyError, TypeError):
+                mismatched.append(drel)
             else:
-                present.append(drel)
+                present.append(f"{drel} ({origin})")
 
     elif pkg == "g3b":
         unnecessary.extend(["gate weights", "Train-meta deltas", "K4"])
@@ -301,8 +307,27 @@ def audit_camera_ready(cfg: dict[str, Any], paths: dict[str, Path]) -> dict[str,
     if (out / "corrected_p/test_family_comparisons_corrected.json").is_file():
         bootstrap_correction_summary = json.loads((out / "corrected_p/test_family_comparisons_corrected.json").read_text(encoding="utf-8"))
         checks["corrected_p"] = {"family": len(bootstrap_correction_summary["rows"]), "max_holm_p_star": bootstrap_correction_summary["max_holm_p_star"], "provenance_mode": bootstrap_correction_summary["provenance_mode"]}
+    # Audit the three CPU analyses only. GPU readiness is tracked separately.
+    tables = {
+        "temporal_audit": ("temporal_audit.csv", 3),
+        "g3a": ("marginal_effects_ci.csv", 36),
+        "corrected_p": ("test_family_comparisons_corrected.csv", 10),
+    }
+    for key, (name, _) in tables.items():
+        table = out / key / name
+        if key in checks:
+            checks[key]["rows"] = len(table.read_text(encoding="utf-8-sig").splitlines()) - 1 if table.is_file() else 0
+    passed = (
+        all(checks.get(key, {}).get("rows") == rows for key, (_, rows) in tables.items())
+        and {row["dataset"] for row in temporal_audit_summary["datasets"]} == set(DATASETS)
+        and checks["temporal_audit"]["sentence_present"]
+        and checks["g3a"]["intervals"] == 36 and checks["g3a"]["parity"] is True
+        and checks["corrected_p"]["family"] == 10
+        and 0 < checks["corrected_p"]["max_holm_p_star"] <= 1
+    )
     return {
-        "status": "PASS" if all(c for c in checks.values()) else "INCOMPLETE",
+        "status": "PASS" if passed else "INCOMPLETE",
+        "scope": "CPU analyses only; see packages for GPU completion",
         "training": False,
         "inference": False,
         "checks": checks,
@@ -489,7 +514,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             elif pkg == "g3d":
                 res[pkg] = release_non_harmful_gate_test(PROJECT_ROOT, paths["source_run_root"], paths["paper_release_root"], paths["raw_root"], paths["metadata_root"], out_root / "g3d", cfg, args.execute_inference, args.allow_cpu_smoke)
             elif pkg == "g3b":
-                res[pkg] = [run_joint_metadata_missingness(paths["source_run_root"], paths["raw_root"], paths["metadata_root"], out_root / "g3b", ds, cfg, args.execute_inference, args.allow_cpu_smoke) for ds in args.datasets]
+                res[pkg] = [run_joint_metadata_missingness(paths["source_run_root"], paths["raw_root"], paths["metadata_root"], out_root / "g3b", ds, cfg, args.execute_inference, args.allow_cpu_smoke, paper_root=paths["paper_release_root"]) for ds in args.datasets]
             elif pkg == "g2":
                 res[pkg] = release_sports_comparison_test(PROJECT_ROOT, paths["raw_root"], paths["metadata_root"], out_root / "g2", cfg, args.execute_inference, args.allow_cpu_smoke)
             elif pkg == "g3c":

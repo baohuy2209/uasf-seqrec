@@ -222,11 +222,23 @@ def _resolve_raw_delta_file(
 
     for path, exp_sha, origin in candidates:
         if path.is_file():
+            if origin == "explicitly_recovered_train_meta":
+                recovery = json.loads((path.parent / "recovery_manifest.json").read_text(encoding="utf-8"))
+                if recovery.get("parity_with_archived_labels_verified") is not True:
+                    raise ValueError("Recovered delta parity has not been verified")
+                exp_sha = recovery["seeds"][f"early_sd_{seed}"]["sha256"]
+            elif origin == "explicit_deltas_root":
+                exp_sha = expected_sha
             raw_bytes, prov = read_verified_bytes(path, expected_sha256=exp_sha, allow_lf_restore=True)
             df = pd.read_csv(io.BytesIO(raw_bytes), float_precision="round_trip")
             required = {"user_idx", "source_name", "delta_ce"}
             if not required.issubset(df.columns):
                 raise ValueError(f"Delta CSV missing required columns {required}: {path}")
+            if (df.empty or df.duplicated(["user_idx", "source_name"]).any()
+                    or df["user_idx"].isna().any() or set(df["source_name"]) != set(SOURCES)
+                    or len(df) != len(SOURCES) * df["user_idx"].nunique()
+                    or not np.isfinite(df["delta_ce"].to_numpy(dtype=float)).all()):
+                raise ValueError(f"Incomplete or invalid Train-meta deltas: {path}")
             return df, prov["verified_sha256"], origin
 
     raise FileNotFoundError(

@@ -326,11 +326,15 @@ def collect_status_matrix(output_root: Path, cfg: dict[str, Any]) -> list[dict[s
         missing_title_manifest_path = out / f"g1/{ds}/metadata/missing_title_embeddings.json"
         if temporal_release_complete:
             st, det = "COMPLETED", "Frozen Test release complete"
+        elif temporal_split_prepared and (missing_title_manifest_path.parent / "manifest.json").is_file() and (
+            missing_title_manifest_path.parent / "title_embeddings.npy"
+        ).is_file():
+            st, det = "PREPARED_AWAITING_LOCK_AND_FIT", "Split and metadata ready; GPU fit/freeze/release pending"
         elif missing_title_manifest_path.is_file() and json.loads(missing_title_manifest_path.read_text(encoding="utf-8")).get("missing_title_count", 0) > 0:
             cnt = json.loads(missing_title_manifest_path.read_text(encoding="utf-8"))["missing_title_count"]
             st, det = "PREPARED_AWAITING_TITLE_ENCODING", f"{cnt} new train-catalog items require authorized title encoding"
         elif temporal_split_prepared:
-            st, det = "PREPARED_AWAITING_LOCK_AND_FIT", "Split and metadata ready; GPU fit/freeze/release pending"
+            st, det = "INCOMPLETE", "G1 metadata manifest or title embeddings missing"
         else:
             st, det = "PENDING", "Not prepared"
         rows.append({"package": f"g1:{ds}", "work_package": "G1 / T02", "priority": "P1" if ds == "beauty" else "P1_after_beauty", "status": st, "detail": det})

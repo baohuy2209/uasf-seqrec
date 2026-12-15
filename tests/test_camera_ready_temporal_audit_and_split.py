@@ -55,10 +55,10 @@ def _write_synthetic_raw_and_meta(root: Path) -> tuple[Path, Path, Path]:
             "in_train_base": a in split.item2idx,
             "categories": json.dumps(["CatA"]),
             "brand": f"brand_{a}",
-            "title": f"Title {a}",
+            "title": "null" if a == "I1" else ("" if a == "I2" else f"Title {a}"),
             "has_category": True,
             "has_brand": True,
-            "has_title": True,
+            "has_title": a != "I2",
         })
     cohort_df = pd.DataFrame(cohort_rows)
     cat_df = cohort_df[cohort_df["in_train_base"]].sort_values("model_item_id").reset_index(drop=True)
@@ -70,7 +70,7 @@ def _write_synthetic_raw_and_meta(root: Path) -> tuple[Path, Path, Path]:
     cat_df[["model_item_id", "has_category", "has_brand", "has_title"]].to_csv(meta_root / "availability_mask.csv", index=False, lineterminator="\n")
 
     vecs = np.zeros((len(cat_df), 384), dtype=np.float32)
-    vecs[:, 0] = 1.0
+    vecs[cat_df["has_title"].to_numpy(), 0] = 1.0
     np.save(meta_root / "title_embeddings.npy", vecs)
 
     from taimma.experiments.camera_ready.common import sha256_file
@@ -118,7 +118,17 @@ def test_global_temporal_split_invariants_and_metadata_reindexing(tmp_path: Path
     prep = prepare_global_temporal_dataset("beauty", raw_root, meta_root, pkg_root, max_seq_len=3)
     assert prep["missing_titles"]["missing_title_count"] >= 1  # I6/I7/I8 weren't in original Train-base!
     assert (pkg_root / "beauty/split_statistics.csv").is_file()
-    assert (pkg_root / "beauty/metadata/missing_title_embeddings.json").is_file()
+    staged = pkg_root / "beauty/metadata"
+    assert (staged / "missing_title_embeddings.json").is_file()
+    meta = pd.read_csv(staged / "metadata.csv", keep_default_na=False).set_index("raw_item_id")
+    vectors = np.load(staged / "title_embeddings_partial.npy", allow_pickle=False)
+    assert meta.loc["I1", "title"] == "null" and meta.loc["I1", "has_title"]
+    assert meta.loc["I2", "title"] == "" and not meta.loc["I2", "has_title"]
+    assert vectors[meta.loc["I1", "model_item_id"] - 1, 0] == 1
+    assert not vectors[meta.loc["I2", "model_item_id"] - 1].any()
+    (pkg_root / "beauty/protocol.lock.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="Preserve"):
+        prepare_global_temporal_dataset("beauty", raw_root, meta_root, pkg_root)
 
 
 def test_global_temporal_all_padding_forward_finite():

@@ -206,6 +206,59 @@ def _load_early_adapter(source_root: Path, dataset: str, job: str, attrs: dict, 
     return adapter, exp_sha, rec
 
 
+def _zero_rate_reference(
+    source_root: Path, frozen: dict[str, str], dataset: str, job: str,
+    checkpoint_sha: str, contexts_sha: str, num_items: int,
+) -> tuple[pd.DataFrame, str]:
+    """Use archived clean ranks or the same checkpoint's verified zero-mask evidence."""
+    job_rel = f"{dataset}/jobs/{job}"
+
+    def verified(relative: str) -> bytes:
+        if not frozen.get(relative):
+            raise ValueError(f"Missing freeze binding for {relative}")
+        return read_verified_bytes(safe_path(source_root, relative), frozen[relative])[0]
+
+    rec = json.loads(verified(f"{job_rel}/completed.json"))
+    checkpoint = rec["checkpoint"]
+    if frozen.get(f"{job_rel}/{checkpoint}") != checkpoint_sha:
+        raise ValueError(f"Checkpoint differs from frozen model for {dataset}/{job}")
+    direct = f"{job_rel}/{(Path(checkpoint).parent / 'per_user_test.csv').as_posix()}"
+    if safe_path(source_root, direct).is_file():
+        return parse_and_validate_ranks(verified(direct), num_items, direct), direct
+
+    # Memo 0711 identifies an Early model by both checkpoint hashes, even at full weight.
+    seed = int(job.rsplit("_", 1)[1])
+    id_job = f"{dataset}/jobs/id_{seed}"
+    id_rec = json.loads(verified(f"{id_job}/completed.json"))
+    fallback_sha = frozen.get(f"{id_job}/{id_rec['checkpoint']}")
+    if not fallback_sha:
+        raise ValueError(f"Unbound ID fallback for {dataset}/{job}")
+    expected_model = canonical_digest(dict(early=checkpoint_sha, fallback=fallback_sha, policy="separate_ID_0711"))
+    for source in SOURCES:
+        prefix = f"{dataset}/robustness_evidence_v3/{job}/{source}_0.00"
+        relative = f"{prefix}/per_user_test.csv"
+        if not safe_path(source_root, relative).is_file():
+            continue
+        manifest = json.loads(verified(f"{prefix}/manifest.json"))
+        signature = manifest["signature"]
+        expected = dict(job=job, seed=seed, source=source, missing_rate=0.0,
+                        contexts_sha256=contexts_sha, model=expected_model)
+        if any(signature.get(k) != v for k, v in expected.items()):
+            raise ValueError(f"Zero-mask evidence signature mismatch: {prefix}")
+        if manifest["files"].get(relative.split("/", 1)[1]) != frozen.get(relative):
+            raise ValueError(f"Zero-mask rank binding mismatch: {relative}")
+        return parse_and_validate_ranks(verified(relative), num_items, relative), relative
+    raise FileNotFoundError(f"No archived zero-mask reference for {dataset}/{job}")
+
+
+def _check_zero_rate(actual: pd.DataFrame, reference: pd.DataFrame, origin: str) -> None:
+    """Require the same users, targets and exact ranks, including misses and OOV."""
+    cols = ["user_idx", "target_idx", "rank"]
+    observed = actual.sort_values("user_idx")[cols].to_numpy()
+    if not np.array_equal(observed, reference[cols].to_numpy()):
+        raise ValueError(f"G3b rate 0.0 user/target/rank mismatch against {origin}")
+
+
 def run_joint_metadata_missingness(
     source_run_root: Path,
     raw_root: Path,
@@ -215,6 +268,7 @@ def run_joint_metadata_missingness(
     cfg: dict[str, Any],
     execute_inference: bool = False,
     allow_cpu_smoke: bool = False,
+    paper_root: Path | None = None,
 ) -> dict[str, Any]:
     """Run G3b joint item-level metadata missingness for one dataset (6 models × 5 rates = 30 cells)."""
     if not execute_inference:
@@ -241,6 +295,9 @@ def run_joint_metadata_missingness(
     batch_size = int(cfg["training"]["batch_size"])
     rates = [float(r) for r in cfg["g3b"]["missing_rates"]]
     contexts_sha = context_signature(samples)
+    freeze_path = paper_root / "run/freeze.json" if paper_root else source_root / "freeze.json"
+    frozen = json.loads(freeze_path.read_text(encoding="utf-8"))["files"]
+    reference_paths: dict[str, str] = {}
 
     with exclusive_lock(ds_root / "g3b.lock"):
         mask_cache: dict[tuple[int, float], tuple[dict[str, Any], pd.DataFrame, str, str, str]] = {}
@@ -267,6 +324,10 @@ def run_joint_metadata_missingness(
                 job = f"{family}_{seed}"
                 adapter, ckpt_sha, rec = _load_early_adapter(source_root, dataset, job, attrs, original_masks, device)
                 cases_info: dict[float, tuple[dict[str, Any], pd.DataFrame, dict[str, Any], np.ndarray]] = {}
+                reference, origin = _zero_rate_reference(
+                    source_root, frozen, dataset, job, ckpt_sha, contexts_sha, split.num_items
+                )
+                reference_paths[job] = origin
                 zero_scores = None
                 zero_probe = None
 
@@ -305,6 +366,7 @@ def run_joint_metadata_missingness(
                         probe_doc = json.loads((case_dir / "probe.json").read_text(encoding="utf-8"))
                         probe_scores = np.load(case_dir / "probe_logits.npy", allow_pickle=False)
                         if rate == 0.0:
+                            _check_zero_rate(ranks_df, reference, origin)
                             zero_scores = probe_scores
                             zero_probe = probe_doc
                     else:
@@ -333,15 +395,8 @@ def run_joint_metadata_missingness(
                             adapter.masks = prev_masks
 
                         ranks_df = rank_frame(eval_res)
-                        # Rate 0.0 parity check against archived unmasked checkpoint ranks.
                         if rate == 0.0:
-                            arch_rel = (Path(rec["checkpoint"]).parent / "per_user_test.csv").as_posix()
-                            arch_path = source_root / dataset / "jobs" / job / arch_rel
-                            if arch_path.is_file():
-                                arch_bytes, _ = read_verified_bytes(arch_path, rec["artifacts"].get(arch_rel), allow_lf_restore=True)
-                                arch_df = parse_and_validate_ranks(arch_bytes, num_items=split.num_items)
-                                if not np.array_equal(ranks_df["rank"].to_numpy(), arch_df["rank"].to_numpy()):
-                                    raise ValueError(f"G3b rate 0.0 ranks disagree with archived unmasked checkpoint for {dataset}/{job}")
+                            _check_zero_rate(ranks_df, reference, origin)
 
                         atomic_write_csv(case_dir / "per_user_test.csv", ranks_df)
                         atomic_write_json(case_dir / "probe.json", probe_doc)
@@ -453,6 +508,7 @@ def run_joint_metadata_missingness(
             "environment": env_info,
             "rows": len(by_seed_df),
             "summary_rows": len(summary_df),
+            "zero_rate_references": reference_paths,
             "evidence_sha256": evidence_hashes,
         })
         return {"dataset": dataset, "rows": len(by_seed_df), "summary_rows": len(summary_df)}

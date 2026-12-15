@@ -21,9 +21,11 @@ def test_sports_comparison_blocks_freeze_when_not_eligible_and_checks_inventory(
 
     assert LABELS_ORDER[0] == "ID" and LABELS_ORDER[-1] == "CBT"
     inv = inventory_sports_foundations(PROJECT_ROOT / "runs/memo0711_v3")
-    # Windows archive has no .pt files
-    assert inv["all_9_present_and_verified"] is False
-    assert len(inv["absent_foundations"]) == 9
+    # A real server may have the entire archive. Test absence on an isolated empty source.
+    empty = inventory_sports_foundations(tmp_path / "empty_source")
+    assert empty["all_9_present_and_verified"] is False
+    assert len(empty["absent_foundations"]) == 9
+    assert inv["all_9_present_and_verified"] == (len(inv["present_foundations"]) == 9)
 
 
 def test_joint_residual_comparability_against_real_completed_json(tmp_path: Path):
@@ -94,3 +96,36 @@ def test_sports_brand_shuffle_preserves_ct_and_missingness(tmp_path: Path):
 
     man = prepare_sports_brand_permutations(tmp_path / "raw", tmp_path / "meta", tmp_path / "g3c")
     assert set(man) == {"brand_seed_42", "brand_seed_43", "brand_seed_44"}
+
+
+@pytest.mark.parametrize("regime,expected", [
+    ("contextual", "contextual"), ("soft_supervision", "averaged"), ("group_level", "group"),
+])
+def test_sports_diagnostics_match_reference_protocol(monkeypatch, regime: str, expected: str) -> None:
+    import numpy as np
+    import pandas as pd
+    from taimma.evaluation import e0_e1_protocol as protocol
+    from taimma.experiments.camera_ready.sports_uasf_comparison import _sports_source_diagnostics
+
+    users = np.arange(60)
+    delta = np.where(users % 2 == 0, 1., -1.)
+    utilities = pd.DataFrame({"user_idx": np.tile(users, 2), "reference_seed": np.repeat([42, 43], len(users)),
+                              "delta_ce": np.r_[delta, delta + 0.2]})
+    features = pd.DataFrame({"user_idx": users, "feat_a": delta, "feat_log_len": np.log(2 + users),
+                             "group_idx": users % 3}).iloc[::-1]
+    original = protocol.evaluate_e1_predictability
+
+    def check_e1(**kw):
+        assert kw["evaluated_regime"] == expected
+        np.testing.assert_allclose(kw["context_features"][:, 0], np.log(2 + users))
+        np.testing.assert_allclose(kw["utility_deltas"], delta if regime == "contextual" else delta + 0.1)
+        np.testing.assert_array_equal(kw["group_indices"], users % 3)
+        return original(**kw)
+
+    monkeypatch.setattr(protocol, "evaluate_e1_predictability", check_e1)
+    monkeypatch.setattr(protocol, "compute_noise_threshold_and_stability",
+                        lambda *a, **kw: protocol.LabelStabilityResult("title", 0.2, 0.4, 0.01, regime))
+    _, e0, e1 = _sports_source_diagnostics("title", utilities, features, "delta_ce", 10, 42)
+    assert e0.e0_passed and e1.evaluated_regime == expected
+    with pytest.raises(ValueError, match="Incomplete paired"):
+        _sports_source_diagnostics("title", utilities.iloc[1:], features, "delta_ce", 10, 42)

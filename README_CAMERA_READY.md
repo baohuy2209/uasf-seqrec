@@ -36,6 +36,25 @@ $env:PYTHONUTF8 = "1"
 .\.venv\Scripts\python.exe scripts/run_camera_ready.py --stage verify-export
 ```
 
+### Server checks before any GPU work
+
+Use the original raw files, metadata and private v3 archive. A Git checkout alone does not contain them.
+Check from the project root in the intended Python environment.
+
+```bash
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+python -B -m metadata_pipeline.validate --dataset all --raw_root data/raw --verify-raw-hash
+python -B scripts/paper_results.py verify
+python -B scripts/run_camera_ready.py --stage preflight --package g1 --datasets beauty sports toys
+python -B scripts/run_camera_ready.py --stage preflight --package g3b --datasets beauty sports toys
+python -B scripts/run_camera_ready.py --stage preflight --package g3d --datasets beauty
+python -B -c "from taimma.experiments.camera_ready.common import load_camera_ready_config, verify_locked_env; print(verify_locked_env(load_camera_ready_config()['environment']))"
+```
+
+- G1 preflight checks original inputs. Re-run prepare on any old partial G1 Sports staging directory before encoding. A literal Title such as `null` stays available as in the original catalog. An empty cell stays missing. Use a fresh `--output` consistently across stages for any finalized or locked dataset.
+- G3b requires frozen weights and the matching original per-user test ranks. Preserve `robustness_evidence_v3` for jobs without a direct rank file. The zero-mask check covers both new and resumed cases.
+- G3d can use the five archived Train-meta delta files or the explicit recovery stage with original checkpoints. Preserve the recovery manifest. The CPU audit covers the three CPU analyses only. Check each GPU package separately.
+
 ### 2. Server GPU Workflow (RTX 4060, `runs/memo0711_v3` with `.pt` weights)
 ```bash
 cd /home/ubuntu/projects/uasf-seqrec

@@ -224,6 +224,45 @@ def _fit_or_adopt_job(
         return rec
 
 
+def _sports_source_diagnostics(
+    source: str, utilities: pd.DataFrame, features: pd.DataFrame,
+    column: str, reps: int, seed: int,
+) -> tuple[Any, Any, Any]:
+    """Apply the same reference-seed and feature conventions as run_e0_e1_evaluation."""
+    from ...evaluation.e0_e1_protocol import (
+        check_e0_heterogeneity, compute_noise_threshold_and_stability, evaluate_e1_predictability,
+    )
+
+    paired = utilities.pivot(index="user_idx", columns="reference_seed", values=column)
+    if set(paired.columns) != {42, 43} or not np.isfinite(paired.to_numpy()).all():
+        raise ValueError(f"Incomplete paired Sports references for {source}")
+    aligned = features.set_index("user_idx", verify_integrity=True)
+    if not paired.index.sort_values().equals(aligned.index.sort_values()):
+        raise ValueError("Sports utility and feature users differ")
+    aligned = aligned.loc[paired.index]
+    columns = ["feat_log_len"] + sorted(c for c in aligned if c.startswith("feat_") and c != "feat_log_len")
+    lengths = np.rint(np.exp(aligned["feat_log_len"].to_numpy()))
+    users = paired.index.tolist()
+    d1, d2 = paired[42].to_numpy(), paired[43].to_numpy()
+    stability = compute_noise_threshold_and_stability(
+        d1, d2, source_name=source, user_indices=users, n_bootstrap=reps, seed=seed,
+    )
+    regime = {"contextual": "contextual", "soft_supervision": "averaged", "group_level": "group"}[
+        stability.stability_regime
+    ]
+    deltas = d1 if regime == "contextual" else (d1 + d2) / 2
+    e0 = check_e0_heterogeneity(
+        deltas=deltas, epsilon=stability.epsilon, sequence_lengths=lengths,
+        source_name=source, user_indices=users, n_bootstrap=reps, seed=seed,
+    )
+    e1 = evaluate_e1_predictability(
+        context_features=aligned[columns].to_numpy(), utility_deltas=deltas, user_indices=users,
+        epsilon=stability.epsilon, source_name=source, n_splits=5, n_bootstrap=reps, seed=seed,
+        evaluated_regime=regime, group_indices=aligned["group_idx"].to_numpy(),
+    )
+    return stability, e0, e1
+
+
 def prepare_and_fit_sports_comparison(
     source_run_root: Path,
     raw_root: Path,
@@ -238,13 +277,7 @@ def prepare_and_fit_sports_comparison(
         raise RuntimeError("G2 fit requires --execute-training")
     import torch
     from ...evaluation.checkpoint2_utility import collect_ablations
-    from ...evaluation.e0_e1_protocol import (
-        check_e0_heterogeneity,
-        check_e1_predictability,
-        compute_noise_threshold_and_stability,
-        evaluate_supervisor_decision,
-        make_utility_labels,
-    )
+    from ...evaluation.e0_e1_protocol import evaluate_supervisor_decision, make_utility_labels
     from ...training.checkpoint2_trainer import ModelSpec, evaluate
     from ...training.selective_fusion import SelectiveGate, gate_evaluate, train_gate
     from ...training.trainer import set_seed
@@ -310,7 +343,7 @@ def prepare_and_fit_sports_comparison(
                     df = rank_frame(ev.result_from_records(recs))
                 atomic_write_csv(csv_p, df)
                 val_frames[lab] = df
-        names, users, mat = aligned_rank_matrix(val_frames)
+        names, users, mat = aligned_rank_matrix(val_frames, split.val_samples)
         g_arr = groups_df.set_index("user_idx").loc[users, "val_group_id"].to_numpy(int)
         # Enforce LABELS_ORDER for tie-breaking
         ordered_idx = [names.index(lab) for lab in LABELS_ORDER]
@@ -367,23 +400,12 @@ def prepare_and_fit_sports_comparison(
     }
     if label_choice in ("CE", "LOG_RANK"):
         col = "delta_ce" if label_choice == "CE" else "delta_rank"
-        feat_cols = sorted(c for c in fixed_features.columns if c.startswith("feat_"))
         stab_res, heterogeneity_results, predictability_results = {}, {}, {}
         for src in SOURCES:
-            sub = util_all[util_all["source_name"] == src]
-            piv = sub.pivot(index="user_idx", columns="reference_seed", values=col)
-            d1, d2 = piv[42].to_numpy(), piv[43].to_numpy()
-            users_arr = piv.index.to_numpy()
-            stab = compute_noise_threshold_and_stability(d1, d2, src, users_arr, int(cfg["statistics"]["bootstrap_reps"]), 42)
-            mean_d = 0.5 * (d1 + d2)
-            # Align features & groups to piv index
-            f_sub = fixed_features.set_index("user_idx").loc[users_arr]
-            heterogeneity_result = check_e0_heterogeneity(mean_d, stab.epsilon, f_sub["feat_log_len"].to_numpy(), src, users_arr, int(cfg["statistics"]["bootstrap_reps"]), 42)
-            predictability_result = check_e1_predictability(
-                d1, d2, stab.epsilon, f_sub[feat_cols].to_numpy(), users_arr, src,
-                int(cfg["statistics"]["bootstrap_reps"]), 42, stab.stability_regime, f_sub["group_idx"].to_numpy(),
+            stab_res[src], heterogeneity_results[src], predictability_results[src] = _sports_source_diagnostics(
+                src, util_all[util_all["source_name"] == src], fixed_features, col,
+                int(cfg["statistics"]["bootstrap_reps"]), int(cfg["statistics"]["bootstrap_seed"]),
             )
-            stab_res[src], heterogeneity_results[src], predictability_results[src] = stab, heterogeneity_result, predictability_result
         report = evaluate_supervisor_decision(stab_res, heterogeneity_results, predictability_results)
         report_dict = {
             "decision": report.decision,
@@ -598,6 +620,14 @@ def release_sports_comparison_test(
             u_df = rank_frame(gate_evaluate(sep, gate, split.test_samples, test_feats, cols, np.array(g_pt["feature_mean"]), np.array(g_pt["feature_scale"]), batch_size))
             atomic_write_csv(release_dir / f"uasf_{seed}_test.csv", u_df)
             test_frames["uasf"][seed] = u_df
+
+        # Align users before both the paired intervals and the bootstrap p-values.
+        from ..checkpoint2_protocol import aligned_rank_matrix
+        for seed in SPORTS_COMPARISON_SEEDS:
+            frames = {m: test_frames[m][seed] for m in SPORTS_COMPARISON_METHODS}
+            aligned_rank_matrix(frames, split.test_samples)
+            for method, frame in frames.items():
+                test_frames[method][seed] = frame.sort_values("user_idx").reset_index(drop=True)
 
         # Test-only public table and separate 6-comparison Holm family.
         table_rows = []
