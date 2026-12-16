@@ -129,3 +129,45 @@ def test_sports_diagnostics_match_reference_protocol(monkeypatch, regime: str, e
     assert e0.e0_passed and e1.evaluated_regime == expected
     with pytest.raises(ValueError, match="Incomplete paired"):
         _sports_source_diagnostics("title", utilities.iloc[1:], features, "delta_ce", 10, 42)
+
+
+def test_sports_checkpoint_only_adoption_and_mismatch_guards(tmp_path, monkeypatch):
+    import numpy as np
+    from dataclasses import asdict
+    from taimma.training.checkpoint2_trainer import ModelSpec
+    from taimma.data.split import SequenceSample
+    from taimma.experiments.camera_ready import sports_uasf_comparison as sports
+    from taimma.experiments.camera_ready.common import canonical_digest, sha256_file
+    from taimma.experiments.checkpoint2_protocol import context_signature
+
+    spec = ModelSpec("early", 42)
+    source = tmp_path / "old"
+    weight = source / "sports/jobs/early_CBT_42/attempt_001/checkpoint.pt"
+    weight.parent.mkdir(parents=True)
+    weight.write_bytes(b"fixture checkpoint")
+    samples = [SequenceSample(0, [1, 2], 3, 2)]
+    rec = dict(spec=asdict(spec), checkpoint="attempt_001/checkpoint.pt",
+               artifacts={"attempt_001/checkpoint.pt": sha256_file(weight)},
+               val_ndcg_10=0.1, best_epoch=1)
+    protocol = source / "sports/protocol.lock.json"
+    protocol.write_text(json.dumps({"data": {"train_base_sha256": context_signature(samples),
+                                            "val_sha256": context_signature(samples)}}))
+    frozen = tmp_path / "freeze.json"
+    frozen.write_text(json.dumps({"files": {"sports/protocol.lock.json": sha256_file(protocol)}}))
+    monkeypatch.setattr(sports, "resolve_project_path", lambda _: frozen)
+    monkeypatch.setattr(sports, "load_archived_job_record", lambda *a: rec)
+    cfg = {"training": {"epochs": 100, "patience": 20, "batch_size": 256}}
+    def adopt(out):
+        return sports._fit_or_adopt_job(source, out, "early_CBT_42", spec, samples, samples,
+                                       3, {}, {}, cfg, "cpu")
+    done = adopt(tmp_path / "new")
+    assert done["adopted_from"] == str(weight.parent.parent)
+    assert done["checkpoint_sha256"] == sha256_file(weight)
+    assert not (weight.parent.parent / "completed.json").exists()
+    rec["spec"] = {**asdict(spec), "source_dropout": 0.2}
+    with pytest.raises(ValueError, match="spec mismatch"):
+        adopt(tmp_path / "wrong")
+    rec["spec"] = asdict(spec)
+    weight.write_bytes(b"wrong weight")
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        adopt(tmp_path / "wrong_weight")

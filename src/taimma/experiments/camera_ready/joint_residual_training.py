@@ -99,6 +99,17 @@ def fit_additional_joint_residual_models(
     validate_catalog_mapping(pd.read_csv(meta_dir / "metadata.csv"), pd.read_csv(meta_dir / "item_map.csv"), split)
     attrs, masks = load_catalog(meta_dir)
     tr_cfg = cfg["training"]
+    historical = json.loads((Path(diagnostics_root) / "beauty/protocol.lock.json").read_text())
+    for key in ("epochs", "patience", "batch_size"):
+        if historical["config"][key] != tr_cfg[key]:
+            raise ValueError(f"K4 historical training budget differs on {key}")
+    historical_data = json.loads((Path(diagnostics_root) / "beauty/jobs/K4/attempt_001/config.json").read_text())["data_signature"]
+    from ...data.split import compute_file_sha256
+    if (historical_data["train_base_sha256"] != context_signature(split.train_base_samples)
+            or historical_data["val_sha256"] != context_signature(split.val_samples)
+            or historical_data["metadata_manifest_sha256"] != sha256_file(meta_dir / "manifest.json")
+            or historical_data["raw_reviews_sha256"] != compute_file_sha256(ingestor.resolve_paths()[0])):
+        raise ValueError("K4 historical data/catalog/context mismatch")
 
     completed = {}
     for seed in JOINT_RESIDUAL_EXTRA_SEEDS:
@@ -107,7 +118,14 @@ def fit_additional_joint_residual_models(
         done_path = job_dir / "completed.json"
         fp = canonical_digest({"spec": asdict(spec), "train_sha": context_signature(split.train_base_samples)})
         if done_path.is_file():
-            completed[seed] = json.loads(done_path.read_text(encoding="utf-8"))
+            rec = json.loads(done_path.read_text(encoding="utf-8"))
+            if rec.get("fingerprint") != fp or rec.get("spec") != asdict(spec):
+                # JSON encodes source tuples as lists.
+                if rec.get("fingerprint") != fp or canonical_digest(rec.get("spec")) != canonical_digest(asdict(spec)):
+                    raise ValueError(f"K4 completed job configuration mismatch for seed {seed}")
+            if sha256_file(job_dir / rec["checkpoint"]) != rec["checkpoint_sha256"]:
+                raise ValueError(f"K4 completed checkpoint SHA256 mismatch for seed {seed}")
+            completed[seed] = rec
             continue
         with exclusive_lock(job_dir / "execution.lock"):
             attempt = job_dir / "attempt_001"

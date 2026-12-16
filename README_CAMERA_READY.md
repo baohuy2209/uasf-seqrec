@@ -7,6 +7,14 @@ This extension implements the **12 December 2026** supervisor-approved post-revi
 - **Private runtime root:** `runs/camera_ready_20261212/<package>/<dataset>/`
 - **Compact public staging export:** `results/camera_ready_20261212/release_v1_1_0_rc/`
 
+## Optional K4 and G2 inputs
+
+K4 requires the original seed-42 completed.json from runs/checkpoint2_20261106/beauty/jobs/K4/.
+Keep this original record when transferring the diagnostic archive. Extra seeds train jointly from scratch, as in the historical K4.
+G2 reuses nine Sports ID, Early CBT and EarlySD checkpoints for seeds 42-44.
+Missing completed records can be read from the bundled frozen v3 metadata. Keep sports/protocol.lock.json with the archive so adoption verifies identical training and validation contexts. Use the original checkpoints under runs/memo0711_v3, not G1 global-split models.
+A failed preflight does not authorize fitting. Run preflight and fit with &&.
+
 ## Non-Negotiable Rules
 1. Original `F2` decision and `results/paper/` (`v1.0.0`) remain untouched.
 2. Default `--stage plan` and `--stage preflight` are read-only and never fit or run inference.

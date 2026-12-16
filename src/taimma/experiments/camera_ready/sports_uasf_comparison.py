@@ -13,6 +13,7 @@ from metadata_pipeline.loader import load_catalog
 from metadata_pipeline.user_grouping import apply_group_rules
 from ...data.ingestion import Amazon2014Ingestor
 from ...data.split import SequenceSplitter
+from ...paths import resolve_project_path
 from ..checkpoint2 import rank_frame
 from ..checkpoint2_protocol import (
     SOURCE_ORDER,
@@ -28,6 +29,7 @@ from .common import (
     atomic_write_csv,
     atomic_write_json,
     canonical_digest,
+    load_archived_job_record,
     corrected_finite_bootstrap_holm,
     create_package_freeze,
     exclusive_lock,
@@ -74,10 +76,14 @@ def inventory_sports_foundations(source_run_root: Path) -> dict[str, Any]:
         for prefix in ("id", "early_CBT", "early_sd"):
             job = f"{prefix}_{seed}"
             comp = source_root / "sports/jobs" / job / "completed.json"
-            if not comp.is_file():
+            try:
+                rec = load_archived_job_record(source_root, "sports", job)
+            except FileNotFoundError:
                 absent.append({"path": f"sports/jobs/{job}/completed.json", "expected_sha256": ""})
                 continue
-            rec = json.loads(comp.read_text(encoding="utf-8"))
+            except (ValueError, KeyError):
+                mismatched.append(f"sports/jobs/{job}/completed.json")
+                continue
             ckpt_rel = rec["checkpoint"]
             exp_sha = rec.get("artifacts", {}).get(ckpt_rel, "")
             ckpt_path = safe_path(comp.parent, ckpt_rel)
@@ -166,9 +172,17 @@ def _fit_or_adopt_job(
     # Reuse only verified 42..44 standard foundations if present in source_run_root.
     if allow_reuse_42_44 and spec.seed in (42, 43, 44) and not job_name.endswith("_plus_meta_42") and "plus_meta" not in job_name:
         src_dir = source_root / "sports/jobs" / job_name
-        src_done = src_dir / "completed.json"
-        if src_done.is_file():
-            srec = json.loads(src_done.read_text(encoding="utf-8"))
+        # Frozen v3 metadata can be recovered even when the server retained only .pt files.
+        srec = load_archived_job_record(source_root, "sports", job_name)
+        if srec:
+            if canonical_digest(srec["spec"]) != canonical_digest(asdict(spec)):
+                raise ValueError(f"Archived Sports spec mismatch for {job_name}")
+            protocol_path = source_root / "sports/protocol.lock.json"
+            frozen = json.loads(resolve_project_path("results/paper/run/freeze.json").read_text())["files"]
+            raw, _ = read_verified_bytes(protocol_path, frozen["sports/protocol.lock.json"])
+            data = json.loads(raw)["data"]
+            if data["train_base_sha256"] != context_signature(train_samples) or data["val_sha256"] != context_signature(val_samples):
+                raise ValueError(f"Archived Sports train/validation contexts differ for {job_name}")
             ckpt_rel = srec["checkpoint"]
             ckpt_path = safe_path(src_dir, ckpt_rel)
             if not ckpt_path.is_file():
