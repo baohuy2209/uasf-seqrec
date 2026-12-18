@@ -53,3 +53,30 @@ python -m pytest tests/test_visualize_memo0711.py -q
 ```
 
 No model forward pass, inference or training is performed. No figures imply seed-level significance or UASF Test results.
+
+## Online appendix: masking curves with ID-only references
+
+Reproduce the two masking figures from saved, original-split results (no training, inference, raw-data loading or checkpoint loading):
+
+```bash
+python scripts/plot_appendix_figures.py --source-run-root runs/memo0711_v3 --camera-ready-root runs/camera_ready_20261212 --output results/appendix_figures
+```
+
+Both commands and paths work on Windows and Linux. Relative paths are resolved from the checkout root. Install the existing analysis extra if Matplotlib is missing: `uv pip install --python .venv/bin/python -e ".[analysis]"` on the server, or use `.venv/Scripts/python.exe` as the Python path on Windows.
+
+Alternatively, use the audited `data/` directory extracted from the Overleaf appendix package, which contains the required tables and measured ID-reference means:
+
+```bash
+python scripts/plot_appendix_figures.py --appendix-data /absolute/path/to/overleaf/data --output results/appendix_figures
+```
+
+Use `--figure joint` or `--figure single` to export only one. Outputs are `joint_missingness_with_id` and `single_source_masking_with_id`, each as PDF/SVG/PNG, plus full-precision mean/SD CSVs, ID-reference CSV and `appendix_figures_manifest.json` with input/script SHA256 and final axes geometry. These are new reporting assets; existing camera-ready exports are not automatically replaced.
+
+- Joint masking: C/B/T are removed together on catalog items; bands combine training/model and mask variation because the mask seed equals the model seed.
+- Single-source masking: only one source is removed, over originally available values; the remaining sources stay unchanged.
+- Both: curves are seed means; bands are sample SD (`ddof=1`), not confidence intervals. Dashed lines are separately trained ID-only models averaged across seeds 42/43/44 on the original split, with no hard-coded paper-rounded constants.
+- Inputs: `{dataset}/robustness.csv`, `g3b/{dataset}/joint_missingness_by_seed.csv`, and ID `completed.json` records with measured test NDCG@10, or the equivalent audited appendix data. Missing inputs, duplicate/incomplete seed grids, wrong split labels in ID-reference CSVs, scaled or non-finite metrics fail explicitly.
+
+```bash
+python -m pytest tests/test_appendix_figures.py -q
+```
