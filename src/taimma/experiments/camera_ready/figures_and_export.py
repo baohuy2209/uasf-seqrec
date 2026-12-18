@@ -11,6 +11,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ..appendix_figures import load_id_reference
+
 from .common import (
     SOURCES,
     atomic_write_bytes,
@@ -104,9 +106,9 @@ def generate_marginal_effects_figure(g3a_dir: Path, figures_dir: Path) -> dict[s
     fig.subplots_adjust(left=0.11, right=0.99, bottom=0.16, top=0.73, wspace=0.12)
     styles = [
         ("early", "stand_alone", -0.24, "#1F5E7B", "o", "Early: $G_{add}$ (vs. $\\emptyset$ ID-only)"),
-        ("early", "conditional", -0.08, "#1F5E7B", "s", "Early: $G_{cond}$ (LOO from CBT)"),
+        ("early", "conditional", -0.08, "#1F5E7B", "s", r"Early: $G_{\mathrm{LOO}}$ (from CBT)"),
         ("late", "stand_alone", 0.08, "#A35D34", "^", "Late (frozen-ID): $G_{add}$"),
-        ("late", "conditional", 0.24, "#A35D34", "D", "Late (frozen-ID): $G_{cond}$"),
+        ("late", "conditional", 0.24, "#A35D34", "D", r"Late (frozen-ID): $G_{\mathrm{LOO}}$"),
     ]
     short_map = {"category": "C", "brand": "B", "title": "T"}
     handles = []
@@ -135,7 +137,7 @@ def generate_marginal_effects_figure(g3a_dir: Path, figures_dir: Path) -> dict[s
         ax.grid(axis="y", alpha=0.20)
         ax.set_axisbelow(True)
     axes[0].set_ylabel(r"$\Delta$ NDCG@10 ($\times 100$)", fontsize=8.0)
-    fig.legend(handles, [s[-1] for s in styles], loc="upper center", ncol=2, bbox_to_anchor=(0.53, 0.995), fontsize=7.0, columnspacing=1.0, handletextpad=0.4)
+    fig.legend(handles, [s[-1] for s in styles], loc="upper center", ncol=2, bbox_to_anchor=(0.53, 0.995), fontsize=7.5, columnspacing=1.0, handletextpad=0.4)
 
     base = Path(figures_dir) / "fig1_source_effects"
     meta = _export_lncs_figure(fig, base, min_font_pt=7.0)
@@ -165,6 +167,10 @@ def generate_single_source_missingness_figure(
 
     agg_rows: list[dict[str, Any]] = []
     input_hashes: dict[str, str] = {}
+    id_input_hashes: dict[str, str] = {}
+    id_reference = load_id_reference(Path(source_run_root), None, id_input_hashes)
+    id_means = id_reference.set_index("dataset")["id_mean_ndcg10"].to_dict()
+    id_input_hashes = {Path(k).resolve().relative_to(Path(source_run_root).resolve()).as_posix(): v for k, v in id_input_hashes.items()}
     paper_manifest_path = Path(paper_release_root) / "release_manifest.json"
     paper_manifest = json.loads(paper_manifest_path.read_text(encoding="utf-8")) if paper_manifest_path.is_file() else None
 
@@ -212,8 +218,11 @@ def generate_single_source_missingness_figure(
         "axes.spines.right": False,
         "legend.frameon": False,
     })
-    fig, axes = plt.subplots(3, 3, figsize=(LNCS_WIDTH_IN, 4.30))
-    fig.subplots_adjust(left=0.13, right=0.985, bottom=0.11, top=0.90, wspace=0.40, hspace=0.56)
+    fig, axes = plt.subplots(3, 3, figsize=(LNCS_WIDTH_IN, 4.30), sharey=False)
+    fig.subplots_adjust(left=0.13, right=0.985, bottom=0.11, top=0.90, wspace=0.60, hspace=0.56)
+
+    from matplotlib.ticker import FixedLocator, MultipleLocator, FormatStrFormatter
+    panel_y_axes: dict[str, Any] = {}
 
     for i, ds in enumerate(DATASETS):
         for j, src in enumerate(SOURCES):
@@ -228,6 +237,30 @@ def generate_single_source_missingness_figure(
                 sd = sub["sd"].to_numpy()
                 ax.plot(x, y, style, color=color, marker=marker, ms=2.6, lw=1.1, label=label)
                 ax.fill_between(x, y - sd, y + sd, color=color, alpha=0.15, linewidth=0)
+            ax.axhline(id_means[ds], color="#444444", linestyle="--", linewidth=0.8, label="ID-only (3-seed mean)")
+            panel = agg_df[(agg_df["dataset"] == ds) & (agg_df["source"] == src)]
+            lower = min(float((panel["mean"] - panel["sd"]).min()), id_means[ds])
+            upper = max(float((panel["mean"] + panel["sd"]).max()), id_means[ds])
+            span = max(upper - lower, 0.001)
+            padding = 0.06 * span
+            target_step = (span + 2 * padding) / 5
+            magnitude = 10 ** math.floor(math.log10(target_step))
+            step = min((v * magnitude for v in (1, 2, 2.5, 4, 5, 10)), key=lambda value: abs(value - target_step))
+            ymin = max(0.0, math.floor((lower - padding) / step) * step)
+            ymax = math.ceil((upper + padding) / step) * step
+            ax.set_ylim(ymin, ymax)
+            ticks = np.arange(round(ymin / step), round(ymax / step) + 1) * step
+            labelled_ticks = np.linspace(ymin, ymax, 3)
+            label_step = (ymax - ymin) / 2
+            ax.yaxis.set_major_locator(FixedLocator(labelled_ticks))
+            ax.yaxis.set_minor_locator(MultipleLocator(step / 2))
+            decimals = max(3, int(math.ceil(-math.log10(label_step))))
+            if not np.isclose(label_step * 10**decimals, round(label_step * 10**decimals)):
+                decimals += 1
+            ax.yaxis.set_major_formatter(FormatStrFormatter(f"%.{decimals}f"))
+            panel_y_axes[f"{ds}/{src}"] = {"limits": [ymin, ymax], "major_step": label_step, "minor_step": step / 2, "labelled_ticks": labelled_ticks.tolist(),
+                "data_envelope": [lower, upper], "includes_id_reference": True}
+            ax.grid(axis="y", which="minor", alpha=0.08)
             ax.set_title(f"({chr(97 + i * 3 + j)}) {ds.capitalize()} / {src.capitalize()}", fontsize=7.5, pad=3)
             ax.set_xticks([0, 20, 40, 60, 80])
             ax.tick_params(labelsize=7.0)
@@ -239,15 +272,23 @@ def generate_single_source_missingness_figure(
                 ax.set_xlabel("Masked (% avail.)", fontsize=7.2)
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", ncol=2, bbox_to_anchor=(0.55, 0.995), fontsize=7.5)
+    fig.legend(handles, labels, loc="upper center", ncol=3, bbox_to_anchor=(0.53, 0.995), fontsize=7.0)
 
     base = Path(figures_dir) / "fig2_robustness_one_source"
     meta = _export_lncs_figure(fig, base, min_font_pt=7.0)
     data_csv = atomic_write_csv(Path(figures_dir) / "fig2_robustness_data.csv", agg_df)
+    id_csv = atomic_write_csv(Path(figures_dir) / "fig2_id_reference.csv", id_reference)
     manifest = {
         "figure": "Figure 2",
         "uncertainty": "Mean ± 1 sample SD across seeds 42, 43, 44",
         "denominator_note": "One-source-at-a-time masking over source-available items (distinct from G3b all-catalog joint masking)",
+        "id_reference_note": "Separately trained original-split ID; arithmetic mean over seeds 42,43,44; no fallback",
+        "id_reference_means": id_means,
+        "id_reference_input_sha256": id_input_hashes,
+        "id_reference_csv_sha256": sha256_file(id_csv),
+        "shared_y_limits": None,
+        "y_scale_note": "Panel-specific truncated y axes include every mean +/- sample SD and the ID-only reference; no interpolation",
+        "panel_y_axes": panel_y_axes,
         "input_sha256": input_hashes,
         "figure_data_sha256": sha256_file(data_csv),
         "pdf_sha256": sha256_file(base.with_suffix(".pdf")),

@@ -80,3 +80,15 @@ Use `--figure joint` or `--figure single` to export only one. Outputs are `joint
 ```bash
 python -m pytest tests/test_appendix_figures.py -q
 ```
+
+## Final camera-ready manuscript assets
+
+```bash
+python scripts/plot_camera_ready_figures.py --output results/manuscript_figures_final
+```
+
+Figure 1 reads the 36 G3a paired-user CI rows and labels conditional gains G_LOO. Figure 2 reads all three original 90-row robustness tables and measured test metrics of ID seeds 42/43/44; it draws labelled dashed ID references and uses panel-specific truncated y ranges covering all mean +/- SD envelopes and ID means, with finer major/minor ticks. Missing ID measurements fail explicitly. No training/inference is performed. The figures retain the existing native 4.80-inch design width and 4.30-inch Figure 2 canvas height.
+
+Copy `source_effects.pdf` and `robustness_three_datasets.pdf` from the output into Overleaf `figs/`. PDF/SVG/PNG, figure-source CSVs and provenance manifests are exported. Figure 1 uncertainty is unadjusted paired-user 95% CI; Figure 2 bands are sample SD, not CI. Recompile the manuscript after replacing the assets.
+
+Figure 2 zoomed-axis revision: panels intentionally use different y ranges, derived from measured curves, their full SD bands, and the measured ID reference. Tick steps and envelopes are saved in fig2_manifest.json. The caption must state that y-axis ranges differ across panels; do not retain the previous common-scale caption.
